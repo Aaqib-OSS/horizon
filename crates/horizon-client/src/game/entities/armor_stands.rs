@@ -1554,12 +1554,26 @@ impl Game<'_> {
         // touches the stand every tick, and a resting stand whose network
         // state was already sent would be marked dirty again and again.
         let mut effect_sync_id: Option<u32> = None;
+        let freezing_effect = self.armor_stands[i].has_effect("minecraft:freezing");
+        let freezing_tick = if freezing_effect {
+            let a = &self.armor_stands[i];
+            let frozen = self
+                .persist
+                .raw
+                .get(&a.id)
+                .map_or(0, crate::game::boats::saved_ticks_frozen);
+            frozen < horizon_client::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE
+                && self.stand_can_freeze(a)
+        } else {
+            false
+        };
         {
             let a = &self.armor_stands[i];
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
                 || a.effects_will_tick()
+                || freezing_tick
             {
                 // The max health a healing effect clamps to this tick:
                 // `LivingEntity.getMaxHealth()` off the stand's live map
@@ -1616,6 +1630,8 @@ impl Game<'_> {
                 } else {
                     return Ok(());
                 };
+                // FreezingMobEffect applies before the duration counts down, even on
+                // its last tick. Remember that increment for the block walk below.
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
                 // water too: a stand is in `#can_breathe_under_water`, so it never
@@ -1669,13 +1685,16 @@ impl Game<'_> {
         }
         // A stand whose last tick changed nothing, and whose surroundings are as they were,
         // changes nothing again: see `StandRestKey`.
-        let rest_key = {
+        let rest_key = if freezing_effect {
+            None
+        } else {
             let free = *pass
                 .obstacle_free
                 .get_or_insert_with(|| !self.stand_obstacles_exist());
             self.stand_rest_key(i, free)
         };
-        if !riding && rest_key.is_some() && rest_key == self.armor_stands[i].rest {
+        if !riding && rest_key.is_some() && rest_key == self.armor_stands[i].rest
+        {
             {
                 let a = &self.armor_stands[i];
                 if a.previous != a.position || a.previous_yaw != a.yaw || !a.speed_instance {
@@ -1884,7 +1903,7 @@ impl Game<'_> {
         }
         // Thawing and powder snow act on the stand whatever its key: a stand they touched
         // is not at rest.
-        loud |= self.armor_stand_powder_snow_tick(i);
+        loud |= self.armor_stand_powder_snow_tick(i, freezing_tick);
         // `LivingEntity.tick`, after `aiStep`: the glide count follows the flag.
         {
             let a = &mut self.armor_stands[i];
@@ -1896,7 +1915,7 @@ impl Game<'_> {
         }
         // This tick started from `rest_key` and, loud or not, may have left the stand at the
         // same key: then every phase above is a fixed point there.
-        let after = if !loud && pass.dead.len() == dead_before {
+        let after = if !freezing_effect && !loud && pass.dead.len() == dead_before {
             let free = pass.obstacle_free.unwrap_or(false);
             self.stand_rest_key(i, free)
         } else {
@@ -1991,6 +2010,28 @@ impl Game<'_> {
                 .add_vector(Vec3::new(xd / dd * 4.0, 0.2, zd / dd * 4.0));
         }
     }
+    pub(in crate::game) fn stand_can_freeze(&self, a: &ArmorStand) -> bool {
+        // LivingEntity.canFreeze checks both the type's current data pack
+        // tags and freeze-immune wearables in any armor slot, including body.
+        let immune = self
+            .res
+            .items()
+            .item_tags
+            .get("minecraft:freeze_immune_wearables");
+        a.fire_ticks <= 0
+            && !self.entity_type_is("minecraft:immune_to_freezing", "minecraft:armor_stand")
+            && ![
+                horizon_items::equipment::HEAD,
+                horizon_items::equipment::CHEST,
+                horizon_items::equipment::LEGS,
+                horizon_items::equipment::FEET,
+                horizon_items::equipment::BODY,
+            ]
+            .into_iter()
+            .filter_map(|slot| a.equipment.get(slot))
+            .any(|stack| immune.is_some_and(|tag| tag.contains(&*stack.item)))
+    }
+
     /// Powder snow's `PowderSnowBlock.entityInside` for armor stand `i`, then
     /// `LivingEntity.aiStep`'s freezing step. Both run after the stand's
     /// `baseTick` fire and its block ignition (`environment_tick`), as
@@ -2003,7 +2044,7 @@ impl Game<'_> {
     ///   `destroyBlock` under `mobGriefing`, a stand being no player) or takes
     ///   a level out of a cauldron, and EXTINGUISH's `clearFire` puts it out;
     /// - FREEZE adds a tick (up to `getTicksRequiredToFreeze`) while the stand
-    ///   can freeze; otherwise it thaws by two. A fire block (`CLEAR_FREEZE`)
+    ///   can freeze; Freezing also holds off thawing by two. A fire block (`CLEAR_FREEZE`)
     ///   or lava (`igniteForTicks`) clears the freeze first, so it ends at 0.
     ///
     /// A marker or `NoGravity` stand has `noPhysics`, so no block reaches it
@@ -2011,7 +2052,7 @@ impl Game<'_> {
     /// `TicksFrozen` is its loaded tag's, as its `Air` is. Freeze damage needs
     /// nothing here: `ArmorStand.hurtServer` ignores it. True when the stand was in snow or
     /// frozen, a tick that is not a fixed point (see `stand_rest_key`).
-    fn armor_stand_powder_snow_tick(&mut self, i: usize) -> bool {
+    fn armor_stand_powder_snow_tick(&mut self, i: usize, freezing_tick: bool) -> bool {
         let facts = self.res.facts();
         let a = &self.armor_stands[i];
         let snow = if Entity::no_physics(a, a.no_physics) {
@@ -2044,34 +2085,24 @@ impl Game<'_> {
         }
         let a = &self.armor_stands[i];
         let id = a.id;
-        let frozen = self
+        let saved_frozen = self
             .persist
             .raw
             .get(&id)
             .map_or(0, crate::game::boats::saved_ticks_frozen);
+        let frozen = if freezing_tick {
+            saved_frozen
+                .wrapping_add(1)
+                .min(horizon_client::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE)
+        } else {
+            saved_frozen
+        };
         let in_snow = !snow.is_empty();
-        if !in_snow && frozen == 0 {
+        if !in_snow && frozen == 0 && !freezing_tick {
             return false;
         }
         let cleared = a.freeze_cleared_by_blocks(&self.world, self.res.facts());
-        // ArmorStand inherits LivingEntity.canFreeze: not a spectator, not a
-        // `#immune_to_freezing` type (armor_stand is not), and no
-        // `#freeze_immune_wearables` piece in an armor slot (the body's too).
-        let immune = self
-            .res
-            .items()
-            .item_tags
-            .get("minecraft:freeze_immune_wearables");
-        let can_freeze = ![
-            horizon_items::equipment::HEAD,
-            horizon_items::equipment::CHEST,
-            horizon_items::equipment::LEGS,
-            horizon_items::equipment::FEET,
-            horizon_items::equipment::BODY,
-        ]
-        .into_iter()
-        .filter_map(|slot| a.equipment.get(slot))
-        .any(|stack| immune.is_some_and(|tag| tag.contains(&*stack.item)));
+        let can_freeze = self.stand_can_freeze(a);
         // Java's int arithmetic wraps at the ends.
         let next = if cleared {
             0
@@ -2079,9 +2110,14 @@ impl Game<'_> {
             frozen
                 .wrapping_add(1)
                 .min(horizon_client::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE)
+        } else if can_freeze && a.has_effect("minecraft:freezing") {
+            frozen
         } else {
             frozen.wrapping_sub(2).max(0)
         };
+        if next == saved_frozen {
+            return false;
+        }
         let horizon_core::nbt::Tag::Compound(map) = self
             .persist
             .raw
