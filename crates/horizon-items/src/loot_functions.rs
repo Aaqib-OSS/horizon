@@ -180,6 +180,16 @@ impl<R: RandomSource> LootContext<'_, R> {
         })
     }
 
+    /// `DataComponentPredicate.matches` of the predicate `id`, by the world's evaluator.
+    /// False without its loot data.
+    pub(super) fn component_matches(&self, id: &str, want: &Value, stack: &ItemStack) -> bool {
+        let Some(data) = self.items.loot_data() else {
+            return false;
+        };
+        let predicate = serde_json::json!({ "predicates": { id: without_nulls(want) } });
+        to_loot(&data, stack, &None).is_some_and(|stack| data.item_matches(&predicate, &stack))
+    }
+
     /// `FilteredFunction.run`.
     pub(super) fn filtered(
         &self,
