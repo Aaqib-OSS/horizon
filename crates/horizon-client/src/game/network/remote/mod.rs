@@ -850,7 +850,7 @@ pub(super) struct Remote {
     custom_completions: std::collections::BTreeSet<String>,
     players: HashMap<u128, String>,
     /// `ClientPacketListener.playerInfoMap` as player-list entries, and which of them are listed.
-    tab_players: HashMap<u128, horizon_client::tab_list::TabPlayer>,
+    pub(in crate::game) tab_players: HashMap<u128, horizon_client::tab_list::TabPlayer>,
     /// Each listed profile's unpacked `textures` property, with its raw
     /// property for signature verification.
     skin_textures: HashMap<u128, StoredTextures>,
@@ -2944,6 +2944,9 @@ mod previous_game_mode_tests;
 
 #[cfg(test)]
 mod respawn_cooldown_tests;
+
+#[cfg(test)]
+mod server_made_state_tests;
 
 #[cfg(test)]
 mod unpredicted_use_tests;
